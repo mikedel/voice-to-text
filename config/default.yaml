@@ -1,0 +1,34 @@
+model:
+  size: "base"
+  language: "en"
+  device: "auto"
+
+audio:
+  sample_rate: 16000
+  input_device: null
+
+hotkeys:
+  toggle: "<super>+<shift>+v"
+  push_to_talk: "<super>+<shift>+b"
+  switch_mode: "<super>+<shift>+c"
+  cancel: "<super>+<shift>+x"
+
+mode: "batch"
+
+injection:
+  method: "auto"
+  typing_delay: 0.01
+  restore_clipboard: true
+
+vad:
+  threshold: 0.5
+  min_speech_duration: 0.25
+  min_silence_duration: 0.8
+
+notifications:
+  enabled: true
+  sound: false
+
+logging:
+  level: "INFO"
+  file: null
