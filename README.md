@@ -38,7 +38,7 @@ sudo apt install portaudio19-dev xdotool xclip libnotify-bin python3-dev python3
 ### 2. Install voice-to-text
 
 ```bash
-git clone https://github.com/YOUR_USER/voice-to-text.git
+git clone https://github.com/mikedel/voice-to-text.git
 cd voice-to-text
 python3 -m venv .venv
 source .venv/bin/activate
