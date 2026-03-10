@@ -234,14 +234,7 @@ If hotkeys conflict with your desktop environment, change them in config.
 
 ### Hotkey characters appearing in text fields
 
-By default, voice-to-text suppresses hotkey trigger keys so they don't reach the focused application (e.g., preventing `Ctrl+Shift+V` from pasting). This requires access to `/dev/uinput`. If you see unwanted characters or clipboard pastes when pressing hotkeys, grant your user uinput access:
-
-```bash
-sudo usermod -aG input $USER
-sudo modprobe uinput
-```
-
-Then log out and back in. You can verify suppression is active by checking the log for `key suppression enabled` at startup. If suppression is unavailable, voice-to-text falls back to a passive listener and logs a warning.
+voice-to-text uses X11 key grabs (`XGrabKey`) to prevent hotkey combos from reaching the focused application (e.g., preventing `Ctrl+Shift+V` from pasting). This works automatically on X11 with `python-xlib` installed (included as a transitive dependency of pynput). You can verify suppression is active by checking the log for `key grabs` at startup. If grabs fail, the log will include a warning with details.
 
 ### Slow transcription on CPU
 

@@ -1,12 +1,26 @@
-"""Global hotkey listener and dispatcher."""
+"""Global hotkey listener and dispatcher.
+
+Uses pynput for keypress detection (via XRecord) and X11 XGrabKey to
+prevent registered hotkey combos from reaching the focused application.
+XGrabKey only intercepts the specific combos we register — all other
+keyboard input passes through untouched.
+"""
 
 import logging
 import threading
+import time
 from typing import Callable
 
 from pynput import keyboard
 
 logger = logging.getLogger(__name__)
+
+try:
+    from Xlib import X, XK
+    from Xlib.display import Display as XDisplay
+    _HAS_XLIB = True
+except ImportError:
+    _HAS_XLIB = False
 
 MODIFIER_MAP = {
     "<super>": {keyboard.Key.cmd, keyboard.Key.cmd_l, keyboard.Key.cmd_r},
@@ -14,6 +28,46 @@ MODIFIER_MAP = {
     "<ctrl>": {keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r},
     "<alt>": {keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r},
 }
+
+_X11_MOD = {
+    "<super>": 1 << 6,   # Mod4Mask
+    "<shift>": 1 << 0,   # ShiftMask
+    "<ctrl>": 1 << 2,    # ControlMask
+    "<alt>": 1 << 3,     # Mod1Mask
+}
+_X11_LOCK_MASK = 1 << 1  # CapsLock
+_X11_MOD2_MASK = 1 << 4  # NumLock
+_X11_LOCK_COMBOS = (0, _X11_LOCK_MASK, _X11_MOD2_MASK, _X11_LOCK_MASK | _X11_MOD2_MASK)
+
+
+def _hotkey_to_x11_grab(xdisplay, hotkey_str: str) -> tuple[int, int] | None:
+    """Convert a hotkey string to (keycode, modifier_mask) for XGrabKey."""
+    parts = [p.strip().lower() for p in hotkey_str.split("+")]
+    mod_mask = 0
+    trigger_name: str | None = None
+
+    for part in parts:
+        if part in _X11_MOD:
+            mod_mask |= _X11_MOD[part]
+        elif len(part) == 1:
+            trigger_name = part
+        elif part.startswith("<") and part.endswith(">"):
+            trigger_name = part[1:-1]
+        else:
+            trigger_name = part
+
+    if trigger_name is None:
+        return None
+
+    keysym = XK.string_to_keysym(trigger_name)
+    if keysym == 0:
+        return None
+
+    keycode = xdisplay.keysym_to_keycode(keysym)
+    if keycode == 0:
+        return None
+
+    return keycode, mod_mask
 
 
 def parse_hotkey(hotkey_str: str) -> tuple[set[keyboard.Key], keyboard.KeyCode | keyboard.Key | None]:
@@ -71,22 +125,20 @@ class HotkeyBinding:
 class HotkeyManager:
     """Manages global hotkey listeners using pynput.
 
-    When possible, starts the listener with suppress=True so that hotkey
-    trigger keys are intercepted and never reach the focused application
-    (preventing characters from being typed or clipboard pastes). Non-hotkey
-    keys are forwarded transparently via a Controller. Falls back to a
-    passive (non-suppressing) listener when /dev/uinput is not accessible.
+    On X11, uses XGrabKey to prevent registered hotkey combinations from
+    reaching the focused application (so pressing e.g. Ctrl+Shift+V won't
+    paste). pynput's passive Listener (via XRecord) still detects the
+    keypresses for dispatch. All non-hotkey keyboard input is unaffected.
     """
 
     def __init__(self):
         self._bindings: list[HotkeyBinding] = []
         self._pressed_keys: set = set()
         self._listener: keyboard.Listener | None = None
-        self._controller: keyboard.Controller | None = None
         self._lock = threading.Lock()
         self._on_ptt_release: Callable | None = None
-        self._suppressed_keys: set = set()
-        self._suppress_active = False
+        self._stop_grab = threading.Event()
+        self._grab_thread: threading.Thread | None = None
 
     def register(self, name: str, hotkey_str: str, callback: Callable) -> None:
         """Register a hotkey binding."""
@@ -102,6 +154,85 @@ class HotkeyManager:
         self._ptt_binding = binding
         logger.info("Registered PTT hotkey: %s -> %s", hotkey_str, name)
 
+    # ---- X11 key grabbing ------------------------------------------------
+
+    def _grab_x11_keys(self) -> None:
+        """Grab registered hotkey combos via XGrabKey so they never reach
+        the focused application.  Hands the display off to a background
+        thread that drains queued events and ungrabs on stop.
+        """
+        if not _HAS_XLIB:
+            logger.info(
+                "python-xlib not available; hotkey combos may produce "
+                "side effects in the focused application."
+            )
+            return
+
+        try:
+            xdisplay = XDisplay()
+            root = xdisplay.screen().root
+            grabbed: list[tuple[int, int]] = []
+
+            for binding in self._bindings:
+                result = _hotkey_to_x11_grab(xdisplay, binding.hotkey_str)
+                if result is None:
+                    logger.warning("Could not map hotkey %s for X11 grab", binding.hotkey_str)
+                    continue
+
+                keycode, mod_mask = result
+                for extra in _X11_LOCK_COMBOS:
+                    root.grab_key(keycode, mod_mask | extra, True, X.GrabModeAsync, X.GrabModeAsync)
+                grabbed.append((keycode, mod_mask))
+                logger.debug("X11 grab: %s (keycode=%d, mask=0x%x)", binding.hotkey_str, keycode, mod_mask)
+
+            xdisplay.sync()
+
+            if not grabbed:
+                xdisplay.close()
+                return
+
+            logger.info("Hotkey suppression enabled via X11 key grabs")
+
+            self._stop_grab.clear()
+            self._grab_thread = threading.Thread(
+                target=self._x11_grab_loop,
+                args=(xdisplay, root, grabbed),
+                daemon=True,
+            )
+            self._grab_thread.start()
+
+        except Exception as exc:
+            logger.warning("X11 key grab failed (%s) — hotkeys may produce side effects", exc)
+
+    def _x11_grab_loop(self, xdisplay, root, grabbed: list[tuple[int, int]]) -> None:
+        """Drain X11 events on the grab display, then ungrab on shutdown."""
+        try:
+            while not self._stop_grab.is_set():
+                while xdisplay.pending_events():
+                    xdisplay.next_event()
+                self._stop_grab.wait(0.2)
+
+            for keycode, mod_mask in grabbed:
+                for extra in _X11_LOCK_COMBOS:
+                    root.ungrab_key(keycode, mod_mask | extra)
+            xdisplay.sync()
+        except Exception:
+            logger.debug("Error in X11 grab loop", exc_info=True)
+        finally:
+            try:
+                xdisplay.close()
+            except Exception:
+                pass
+
+    def _ungrab_x11_keys(self) -> None:
+        """Signal the grab thread to release all X11 key grabs and exit."""
+        self._stop_grab.set()
+        if self._grab_thread is not None:
+            self._grab_thread.join(timeout=2.0)
+            self._grab_thread = None
+
+    # ---- Key event handling (pynput) -------------------------------------
+
     def _normalize_key(self, key) -> set:
         """Return the set of canonical keys that match the pressed key."""
         result = set()
@@ -113,21 +244,6 @@ class HotkeyManager:
                 break
 
         return result
-
-    def _is_modifier(self, key) -> bool:
-        """Check if a key is a modifier (Ctrl, Shift, Alt, Super)."""
-        for mod_keys in MODIFIER_MAP.values():
-            if key in mod_keys:
-                return True
-        return False
-
-    def _key_id(self, key) -> tuple:
-        """Create a hashable, case-normalized identifier for suppression tracking."""
-        if isinstance(key, keyboard.KeyCode):
-            if key.char:
-                return ("char", key.char.lower())
-            return ("vk", getattr(key, "vk", None))
-        return ("special", key)
 
     def _check_modifiers(self, binding: HotkeyBinding) -> bool:
         """Check if all modifiers for a binding are currently pressed."""
@@ -143,71 +259,36 @@ class HotkeyManager:
                     return False
         return True
 
-    def _find_matching_binding(self, key) -> HotkeyBinding | None:
-        """Return the first binding whose trigger and modifiers match the current state."""
-        for binding in self._bindings:
-            if binding.trigger is None:
-                continue
-
-            trigger_match = False
-            if isinstance(binding.trigger, keyboard.KeyCode) and isinstance(key, keyboard.KeyCode):
-                if binding.trigger.char and key.char:
-                    trigger_match = binding.trigger.char.lower() == key.char.lower()
-            elif binding.trigger == key:
-                trigger_match = True
-
-            if trigger_match and self._check_modifiers(binding):
-                return binding
-        return None
-
-    def _forward_press(self, key) -> None:
-        if self._suppress_active and self._controller:
-            try:
-                self._controller.press(key)
-            except Exception:
-                logger.debug("Failed to forward key press: %s", key)
-
-    def _forward_release(self, key) -> None:
-        if self._suppress_active and self._controller:
-            try:
-                self._controller.release(key)
-            except Exception:
-                logger.debug("Failed to forward key release: %s", key)
-
     def _on_press(self, key) -> None:
         with self._lock:
             normalized = self._normalize_key(key)
             self._pressed_keys.update(normalized)
 
-            if self._is_modifier(key):
-                self._forward_press(key)
-                return
+            for binding in self._bindings:
+                if binding.trigger is None:
+                    continue
 
-            binding = self._find_matching_binding(key)
-            if binding is not None:
-                self._suppressed_keys.add(self._key_id(key))
+                trigger_match = False
+                if isinstance(binding.trigger, keyboard.KeyCode) and isinstance(key, keyboard.KeyCode):
+                    if binding.trigger.char and key.char:
+                        trigger_match = binding.trigger.char.lower() == key.char.lower()
+                elif binding.trigger == key:
+                    trigger_match = True
 
-                if hasattr(self, "_ptt_binding") and binding is self._ptt_binding:
-                    if not binding.is_held:
-                        binding.is_held = True
-                        logger.debug("Hotkey pressed: %s", binding.name)
+                if trigger_match and self._check_modifiers(binding):
+                    if hasattr(self, "_ptt_binding") and binding is self._ptt_binding:
+                        if not binding.is_held:
+                            binding.is_held = True
+                            logger.debug("Hotkey pressed: %s", binding.name)
+                            threading.Thread(target=binding.callback, daemon=True).start()
+                    else:
+                        logger.debug("Hotkey triggered: %s", binding.name)
                         threading.Thread(target=binding.callback, daemon=True).start()
-                else:
-                    logger.debug("Hotkey triggered: %s", binding.name)
-                    threading.Thread(target=binding.callback, daemon=True).start()
-                return
-
-            self._forward_press(key)
 
     def _on_release(self, key) -> None:
         with self._lock:
             normalized = self._normalize_key(key)
             self._pressed_keys -= normalized
-
-            key_id = self._key_id(key)
-            was_suppressed = key_id in self._suppressed_keys
-            if was_suppressed:
-                self._suppressed_keys.discard(key_id)
 
             if hasattr(self, "_ptt_binding") and self._on_ptt_release:
                 binding = self._ptt_binding
@@ -223,49 +304,24 @@ class HotkeyManager:
                     logger.debug("PTT released: %s", binding.name)
                     threading.Thread(target=self._on_ptt_release, daemon=True).start()
 
-            if not was_suppressed:
-                self._forward_release(key)
+    # ---- Lifecycle -------------------------------------------------------
 
     def start(self) -> None:
-        """Start the global hotkey listener.
-
-        Attempts suppress=True first so hotkey trigger keys don't reach
-        other applications.  Falls back to a passive listener when uinput
-        is unavailable.
-        """
+        """Start the global hotkey listener."""
         if self._listener is not None:
             logger.warning("Hotkey listener already running")
             return
 
         logger.info("Starting global hotkey listener")
 
-        self._controller = keyboard.Controller()
+        self._grab_x11_keys()
+
         self._listener = keyboard.Listener(
             on_press=self._on_press,
             on_release=self._on_release,
-            suppress=True,
         )
         self._listener.daemon = True
         self._listener.start()
-
-        self._listener.join(timeout=0.5)
-        if self._listener.is_alive():
-            self._suppress_active = True
-            logger.info("Hotkey listener started with key suppression enabled")
-        else:
-            logger.warning(
-                "Key suppression not available — hotkey trigger keys may still "
-                "reach focused applications. Ensure /dev/uinput is accessible "
-                "(e.g. add your user to the 'input' group and re-login).",
-            )
-            self._suppress_active = False
-            self._controller = None
-            self._listener = keyboard.Listener(
-                on_press=self._on_press,
-                on_release=self._on_release,
-            )
-            self._listener.daemon = True
-            self._listener.start()
 
     def stop(self) -> None:
         """Stop the global hotkey listener."""
@@ -273,8 +329,7 @@ class HotkeyManager:
             logger.info("Stopping global hotkey listener")
             self._listener.stop()
             self._listener = None
-            self._suppress_active = False
-            self._controller = None
+        self._ungrab_x11_keys()
 
     @property
     def is_running(self) -> bool:
