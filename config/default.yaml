@@ -9,7 +9,7 @@ audio:
 
 hotkeys:
   toggle: "<super>+<shift>+v"
-  push_to_talk: "<super>+<shift>+b"
+  push_to_talk: "<ctrl>+<super>+<alt>+space"
   switch_mode: "<super>+<shift>+c"
   cancel: "<super>+<shift>+x"
 
