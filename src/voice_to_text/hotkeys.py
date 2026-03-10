@@ -69,14 +69,24 @@ class HotkeyBinding:
 
 
 class HotkeyManager:
-    """Manages global hotkey listeners using pynput."""
+    """Manages global hotkey listeners using pynput.
+
+    When possible, starts the listener with suppress=True so that hotkey
+    trigger keys are intercepted and never reach the focused application
+    (preventing characters from being typed or clipboard pastes). Non-hotkey
+    keys are forwarded transparently via a Controller. Falls back to a
+    passive (non-suppressing) listener when /dev/uinput is not accessible.
+    """
 
     def __init__(self):
         self._bindings: list[HotkeyBinding] = []
         self._pressed_keys: set = set()
         self._listener: keyboard.Listener | None = None
+        self._controller: keyboard.Controller | None = None
         self._lock = threading.Lock()
         self._on_ptt_release: Callable | None = None
+        self._suppressed_keys: set = set()
+        self._suppress_active = False
 
     def register(self, name: str, hotkey_str: str, callback: Callable) -> None:
         """Register a hotkey binding."""
@@ -104,6 +114,21 @@ class HotkeyManager:
 
         return result
 
+    def _is_modifier(self, key) -> bool:
+        """Check if a key is a modifier (Ctrl, Shift, Alt, Super)."""
+        for mod_keys in MODIFIER_MAP.values():
+            if key in mod_keys:
+                return True
+        return False
+
+    def _key_id(self, key) -> tuple:
+        """Create a hashable, case-normalized identifier for suppression tracking."""
+        if isinstance(key, keyboard.KeyCode):
+            if key.char:
+                return ("char", key.char.lower())
+            return ("vk", getattr(key, "vk", None))
+        return ("special", key)
+
     def _check_modifiers(self, binding: HotkeyBinding) -> bool:
         """Check if all modifiers for a binding are currently pressed."""
         for mod_key in binding.modifiers:
@@ -118,36 +143,71 @@ class HotkeyManager:
                     return False
         return True
 
+    def _find_matching_binding(self, key) -> HotkeyBinding | None:
+        """Return the first binding whose trigger and modifiers match the current state."""
+        for binding in self._bindings:
+            if binding.trigger is None:
+                continue
+
+            trigger_match = False
+            if isinstance(binding.trigger, keyboard.KeyCode) and isinstance(key, keyboard.KeyCode):
+                if binding.trigger.char and key.char:
+                    trigger_match = binding.trigger.char.lower() == key.char.lower()
+            elif binding.trigger == key:
+                trigger_match = True
+
+            if trigger_match and self._check_modifiers(binding):
+                return binding
+        return None
+
+    def _forward_press(self, key) -> None:
+        if self._suppress_active and self._controller:
+            try:
+                self._controller.press(key)
+            except Exception:
+                logger.debug("Failed to forward key press: %s", key)
+
+    def _forward_release(self, key) -> None:
+        if self._suppress_active and self._controller:
+            try:
+                self._controller.release(key)
+            except Exception:
+                logger.debug("Failed to forward key release: %s", key)
+
     def _on_press(self, key) -> None:
         with self._lock:
             normalized = self._normalize_key(key)
             self._pressed_keys.update(normalized)
 
-            for binding in self._bindings:
-                if binding.trigger is None:
-                    continue
+            if self._is_modifier(key):
+                self._forward_press(key)
+                return
 
-                trigger_match = False
-                if isinstance(binding.trigger, keyboard.KeyCode) and isinstance(key, keyboard.KeyCode):
-                    if binding.trigger.char and key.char:
-                        trigger_match = binding.trigger.char.lower() == key.char.lower()
-                elif binding.trigger == key:
-                    trigger_match = True
+            binding = self._find_matching_binding(key)
+            if binding is not None:
+                self._suppressed_keys.add(self._key_id(key))
 
-                if trigger_match and self._check_modifiers(binding):
-                    if hasattr(self, "_ptt_binding") and binding is self._ptt_binding:
-                        if not binding.is_held:
-                            binding.is_held = True
-                            logger.debug("Hotkey pressed: %s", binding.name)
-                            threading.Thread(target=binding.callback, daemon=True).start()
-                    else:
-                        logger.debug("Hotkey triggered: %s", binding.name)
+                if hasattr(self, "_ptt_binding") and binding is self._ptt_binding:
+                    if not binding.is_held:
+                        binding.is_held = True
+                        logger.debug("Hotkey pressed: %s", binding.name)
                         threading.Thread(target=binding.callback, daemon=True).start()
+                else:
+                    logger.debug("Hotkey triggered: %s", binding.name)
+                    threading.Thread(target=binding.callback, daemon=True).start()
+                return
+
+            self._forward_press(key)
 
     def _on_release(self, key) -> None:
         with self._lock:
             normalized = self._normalize_key(key)
             self._pressed_keys -= normalized
+
+            key_id = self._key_id(key)
+            was_suppressed = key_id in self._suppressed_keys
+            if was_suppressed:
+                self._suppressed_keys.discard(key_id)
 
             if hasattr(self, "_ptt_binding") and self._on_ptt_release:
                 binding = self._ptt_binding
@@ -163,19 +223,49 @@ class HotkeyManager:
                     logger.debug("PTT released: %s", binding.name)
                     threading.Thread(target=self._on_ptt_release, daemon=True).start()
 
+            if not was_suppressed:
+                self._forward_release(key)
+
     def start(self) -> None:
-        """Start the global hotkey listener."""
+        """Start the global hotkey listener.
+
+        Attempts suppress=True first so hotkey trigger keys don't reach
+        other applications.  Falls back to a passive listener when uinput
+        is unavailable.
+        """
         if self._listener is not None:
             logger.warning("Hotkey listener already running")
             return
 
         logger.info("Starting global hotkey listener")
+
+        self._controller = keyboard.Controller()
         self._listener = keyboard.Listener(
             on_press=self._on_press,
             on_release=self._on_release,
+            suppress=True,
         )
         self._listener.daemon = True
         self._listener.start()
+
+        self._listener.join(timeout=0.5)
+        if self._listener.is_alive():
+            self._suppress_active = True
+            logger.info("Hotkey listener started with key suppression enabled")
+        else:
+            logger.warning(
+                "Key suppression not available — hotkey trigger keys may still "
+                "reach focused applications. Ensure /dev/uinput is accessible "
+                "(e.g. add your user to the 'input' group and re-login).",
+            )
+            self._suppress_active = False
+            self._controller = None
+            self._listener = keyboard.Listener(
+                on_press=self._on_press,
+                on_release=self._on_release,
+            )
+            self._listener.daemon = True
+            self._listener.start()
 
     def stop(self) -> None:
         """Stop the global hotkey listener."""
@@ -183,6 +273,8 @@ class HotkeyManager:
             logger.info("Stopping global hotkey listener")
             self._listener.stop()
             self._listener = None
+            self._suppress_active = False
+            self._controller = None
 
     @property
     def is_running(self) -> bool:

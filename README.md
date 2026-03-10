@@ -232,6 +232,17 @@ echo $XDG_SESSION_TYPE
 
 If hotkeys conflict with your desktop environment, change them in config.
 
+### Hotkey characters appearing in text fields
+
+By default, voice-to-text suppresses hotkey trigger keys so they don't reach the focused application (e.g., preventing `Ctrl+Shift+V` from pasting). This requires access to `/dev/uinput`. If you see unwanted characters or clipboard pastes when pressing hotkeys, grant your user uinput access:
+
+```bash
+sudo usermod -aG input $USER
+sudo modprobe uinput
+```
+
+Then log out and back in. You can verify suppression is active by checking the log for `key suppression enabled` at startup. If suppression is unavailable, voice-to-text falls back to a passive listener and logs a warning.
+
 ### Slow transcription on CPU
 
 Use a smaller model:
